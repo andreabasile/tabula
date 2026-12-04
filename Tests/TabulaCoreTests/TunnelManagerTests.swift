@@ -69,6 +69,72 @@ struct TunnelManagerTests {
         #expect(launcher.launched.isEmpty)
     }
 
+    @Test func tunnelThatAnsweredAndFellSilentIsRelaunched() async throws {
+        let launcher = FakeLauncher()
+        let manager = TunnelManager(launcher: launcher, probe: ScriptedProbe([false, true, false, true]), pollInterval: .milliseconds(5))
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner)
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner)
+        #expect(launcher.launched.count == 2)
+        #expect(launcher.processes.first?.isRunning == false)
+        #expect(launcher.processes.last?.isRunning == true)
+    }
+
+    @Test func tunnelThatNeverAnsweredIsReusedByConcurrentConnections() async throws {
+        let launcher = FakeLauncher()
+        let manager = TunnelManager(launcher: launcher, probe: FakeProbe(openAfterChecks: 4), pollInterval: .milliseconds(5))
+        async let first: Void = manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner)
+        async let second: Void = manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: UUID())
+        _ = try await (first, second)
+        #expect(launcher.launched.count == 1)
+    }
+
+    @Test func concurrentReconnectsRelaunchADeadTunnelOnlyOnce() async throws {
+        let launcher = FakeLauncher()
+        let gate = Gate()
+        let probe = ScriptedProbe([{ false }, { true }, { await gate.wait(); return false }, { false }, { true }])
+        let manager = TunnelManager(launcher: launcher, probe: probe, pollInterval: .milliseconds(5))
+        let (late, early) = (UUID(), UUID())
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner)
+        let lateReconnect = Task { try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: late) }
+        await probe.waitForCalls(3)
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: early)
+        gate.open()
+        try await lateReconnect.value
+        #expect(launcher.launched.count == 2)
+        #expect(launcher.processes.last?.isRunning == true)
+        await manager.release(owner: late)
+        await manager.release(owner: early)
+        #expect(launcher.processes.last?.isRunning == true)
+        await manager.release(owner: owner)
+        #expect(launcher.processes.last?.isRunning == false)
+    }
+
+    @Test func relaunchStopsTheOldGroupEvenAfterTheShellExited() async throws {
+        let launcher = FakeLauncher(exitCode: 0, exitsImmediately: true)
+        let manager = TunnelManager(launcher: launcher, probe: ScriptedProbe([false, true, false, true]), pollInterval: .milliseconds(5))
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner)
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner)
+        #expect(launcher.launched.count == 2)
+        #expect(launcher.processes.first?.stopRequests == 1)
+    }
+
+    @Test func failureOfAReplacedProcessKeepsItsReplacement() async throws {
+        let launcher = FakeLauncher()
+        let gate = Gate()
+        let probe = ScriptedProbe([{ false }, { await gate.wait(); return false }, { false }, { true }])
+        let manager = TunnelManager(launcher: launcher, probe: probe, pollInterval: .milliseconds(5))
+        let other = UUID()
+        let starting = Task { try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: owner) }
+        await probe.waitForCalls(2)
+        launcher.processes.first?.exit(1)
+        try await manager.prepare(tunnelScript, host: "127.0.0.1", port: 15432, owner: other)
+        gate.open()
+        await #expect(throws: PreConnectScriptError.self) { try await starting.value }
+        await manager.release(owner: owner)
+        await manager.release(owner: other)
+        #expect(launcher.processes.last?.isRunning == false)
+    }
+
     @Test func realShellRunsScripts() async throws {
         let process = try SystemScriptLauncher().launch("echo tunnel-ok; exit 3")
         for _ in 0..<100 where process.isRunning { try await Task.sleep(for: .milliseconds(20)) }
@@ -122,10 +188,50 @@ final class FakeProbe: PortProbing, @unchecked Sendable {
     }
 }
 
+/// Answers in order, then `fallback`; an answer can suspend to interleave concurrent callers.
+final class ScriptedProbe: PortProbing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [@Sendable () async -> Bool]
+    private var calls = 0
+    private let fallback: Bool
+
+    init(_ answers: [@Sendable () async -> Bool], then fallback: Bool = true) {
+        self.answers = answers
+        self.fallback = fallback
+    }
+
+    convenience init(_ answers: [Bool], then fallback: Bool = true) {
+        self.init(answers.map { answer in { answer } }, then: fallback)
+    }
+
+    func isOpen(host: String, port: Int) async -> Bool {
+        let next = lock.withLock {
+            calls += 1
+            return answers.isEmpty ? nil : answers.removeFirst()
+        }
+        guard let next else { return fallback }
+        return await next()
+    }
+
+    func waitForCalls(_ count: Int) async {
+        while lock.withLock({ calls < count }) { try? await Task.sleep(for: .milliseconds(2)) }
+    }
+}
+
+final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    func open() { lock.withLock { isOpen = true } }
+    func wait() async {
+        while !lock.withLock({ isOpen }) { try? await Task.sleep(for: .milliseconds(2)) }
+    }
+}
+
 final class FakeProcess: RunningScript, @unchecked Sendable {
     private let lock = NSLock()
     private var running: Bool
-    private let code: Int32?
+    private var code: Int32?
+    private var stops = 0
     let output: String
 
     init(exitCode: Int32?, output: String, exitsImmediately: Bool) {
@@ -136,8 +242,10 @@ final class FakeProcess: RunningScript, @unchecked Sendable {
 
     var isRunning: Bool { lock.withLock { running } }
     var exitCode: Int32? { lock.withLock { running ? nil : (code ?? 15) } }
-    func requestStop() { lock.withLock { running = false } }
+    var stopRequests: Int { lock.withLock { stops } }
+    func requestStop() { lock.withLock { running = false; stops += 1 } }
     func finishStop(by deadline: ContinuousClock.Instant) {}
+    func exit(_ exitCode: Int32) { lock.withLock { running = false; code = exitCode } }
 }
 
 final class FakeLauncher: ScriptLaunching, @unchecked Sendable {
@@ -167,22 +275,62 @@ final class FakeLauncher: ScriptLaunching, @unchecked Sendable {
     }
 }
 
+/// A Python one-liner bound to `port` that runs `onEachClient` with `c`, the accepted socket.
+func pythonListener(port: Int, onEachClient: String) -> String {
+    "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(port))); s.listen(50); [(lambda c: (\(onEachClient)))(s.accept()[0]) for _ in iter(int, 1)]"
+}
+
+let answersN = "c.recv(8), c.sendall(b'N'), c.close()"
+
 struct TunnelIntegrationTests {
     /// A real "tunnel": zsh starts a listener two levels deep, like aws → session-manager-plugin.
     @Test func opensWaitsAndTearsDownARealListener() async throws {
         let port = Int.random(in: 40000...49000)
-        let manager = TunnelManager(launcher: SystemScriptLauncher(), probe: TCPPortProbe())
-        let listener = "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(port))); s.listen(50); time.sleep(60)"
+        let manager = TunnelManager(launcher: SystemScriptLauncher(), probe: PostgresProbe())
+        let listener = pythonListener(port: port, onEachClient: answersN)
         let script = PreConnectScript(script: "sleep 0.5; /bin/zsh -c \"python3 -c \\\"\(listener)\\\"\"", waitsForPort: true, timeoutSeconds: 10)
         let owner = UUID()
 
-        #expect(await TCPPortProbe().isOpen(host: "127.0.0.1", port: port) == false)
+        #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port) == false)
         try await manager.prepare(script, host: "127.0.0.1", port: port, owner: owner)
-        #expect(await TCPPortProbe().isOpen(host: "127.0.0.1", port: port))
+        #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port))
 
         await manager.release(owner: owner)
         try await Task.sleep(for: .milliseconds(500))
-        #expect(await TCPPortProbe().isOpen(host: "127.0.0.1", port: port) == false)
+        #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port) == false)
+    }
+}
+
+struct PostgresProbeTests {
+    func withListener(onEachClient: String?, _ body: (Int) async throws -> Void) async throws {
+        let port = Int.random(in: 30000...39000)
+        let mute = "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(port))); s.listen(50); time.sleep(60)"
+        let code = onEachClient.map { pythonListener(port: port, onEachClient: $0) } ?? mute
+        let process = try ShellProcess(script: "python3 -c \"\(code)\"")
+        defer { process.terminate() }
+        try await Task.sleep(for: .milliseconds(500))
+        try await body(port)
+    }
+
+    @Test func listenerThatAnswersTheSSLRequestIsOpen() async throws {
+        try await withListener(onEachClient: answersN) { port in
+            #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port))
+        }
+    }
+
+    /// The hung session-manager-plugin: it accepts connections but never forwards a byte.
+    @Test func listenerThatNeverAnswersIsClosed() async throws {
+        try await withListener(onEachClient: nil) { port in
+            let started = ContinuousClock.now
+            #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port) == false)
+            #expect(ContinuousClock.now - started < .seconds(7))
+        }
+    }
+
+    @Test func listenerThatHangsUpIsClosed() async throws {
+        try await withListener(onEachClient: "c.close()") { port in
+            #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port) == false)
+        }
     }
 }
 
@@ -191,16 +339,16 @@ struct TunnelProcessGroupTests {
     /// tunnel open. Signalling the process group must still reach them.
     @Test func releaseKillsChildrenEvenAfterTheShellExited() async throws {
         let port = Int.random(in: 50000...59000)
-        let manager = TunnelManager(launcher: SystemScriptLauncher(), probe: TCPPortProbe())
-        let listener = "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', \(port))); s.listen(50); time.sleep(60)"
+        let manager = TunnelManager(launcher: SystemScriptLauncher(), probe: PostgresProbe())
+        let listener = pythonListener(port: port, onEachClient: answersN)
         let script = PreConnectScript(script: "python3 -c \"\(listener)\" & sleep 0.3; exit 0", waitsForPort: true, timeoutSeconds: 10)
         let owner = UUID()
         try await manager.prepare(script, host: "127.0.0.1", port: port, owner: owner)
-        #expect(await TCPPortProbe().isOpen(host: "127.0.0.1", port: port))
+        #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port))
         try await Task.sleep(for: .milliseconds(400))
         await manager.release(owner: owner)
         try await Task.sleep(for: .milliseconds(500))
-        #expect(await TCPPortProbe().isOpen(host: "127.0.0.1", port: port) == false)
+        #expect(await PostgresProbe().isOpen(host: "127.0.0.1", port: port) == false)
     }
 }
 

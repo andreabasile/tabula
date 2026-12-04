@@ -32,6 +32,7 @@ public actor TunnelManager {
     private struct Tunnel {
         var process: RunningScript
         var owners: Set<UUID>
+        var hasAnswered = false
     }
 
     private let launcher: ScriptLaunching
@@ -79,19 +80,22 @@ public actor TunnelManager {
 
     private func openTunnel(_ script: PreConnectScript, host: String, port: Int, owner: UUID) async throws {
         let endpoint = "\(host):\(port)"
+        let probed = tunnels[endpoint]?.process
         if await probe.isOpen(host: host, port: port) {
             tunnels[endpoint]?.owners.insert(owner)
+            tunnels[endpoint]?.hasAnswered = true
             return
         }
-        let process = try reuseOrLaunch(script, endpoint: endpoint, owner: owner)
+        let process = try reuseOrLaunch(script, endpoint: endpoint, owner: owner, probed: probed)
         let deadline = ContinuousClock.now + .seconds(script.timeoutSeconds)
         while ContinuousClock.now < deadline {
             if await probe.isOpen(host: host, port: port) {
+                if tunnels[endpoint]?.process === process { tunnels[endpoint]?.hasAnswered = true }
                 return
             }
             // A script that exits 0 may have started the tunnel in background: keep probing.
             if let code = process.exitCode, code != 0 {
-                tunnels[endpoint] = nil
+                if tunnels[endpoint]?.process === process { tunnels[endpoint] = nil }
                 throw PreConnectScriptError.scriptFailed(exitCode: code, output: process.output)
             }
             try await Task.sleep(for: pollInterval)
@@ -101,14 +105,22 @@ public actor TunnelManager {
         throw PreConnectScriptError.portNeverOpened(host: host, port: port, seconds: script.timeoutSeconds, output: process.output)
     }
 
-    private func reuseOrLaunch(_ script: PreConnectScript, endpoint: String, owner: UUID) throws -> RunningScript {
-        if var existing = tunnels[endpoint], existing.process.isRunning {
-            existing.owners.insert(owner)
-            tunnels[endpoint] = existing
-            return existing.process
+    /// A tunnel that answered and now stays silent is dead (SSM dropped the session while
+    /// the plugin kept the port): it is stopped and relaunched. One that never answered is still starting.
+    private func reuseOrLaunch(_ script: PreConnectScript, endpoint: String, owner: UUID, probed: RunningScript?) throws -> RunningScript {
+        if var existing = tunnels[endpoint] {
+            let isStillStarting = existing.process.isRunning && !existing.hasAnswered
+            let replacedByAnotherCaller = existing.process !== probed
+            if isStillStarting || replacedByAnotherCaller {
+                existing.owners.insert(owner)
+                tunnels[endpoint] = existing
+                return existing.process
+            }
+            // Also when zsh has exited: its children may still hold the port.
+            existing.process.terminate()
         }
         let process = try launcher.launch(script.script)
-        tunnels[endpoint] = Tunnel(process: process, owners: [owner])
+        tunnels[endpoint] = Tunnel(process: process, owners: (tunnels[endpoint]?.owners ?? []).union([owner]))
         return process
     }
 

@@ -26,7 +26,7 @@ final class AppModel {
         self.store = store
         self.sessionFactory = SessionFactory(
             tokens: CachedTokenProvider(generator: AWSCLITokenGenerator()),
-            tunnels: TunnelManager(launcher: SystemScriptLauncher(registry: Self.tunnelRegistry), probe: TCPPortProbe())
+            tunnels: TunnelManager(launcher: SystemScriptLauncher(registry: Self.tunnelRegistry), probe: PostgresProbe())
         )
         reload()
         importFromLaunchEnvironment()

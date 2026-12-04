@@ -133,8 +133,9 @@ final class ShellProcess: RunningScript, @unchecked Sendable {
 
 }
 
-/// A TCP connect with a short timeout: enough to tell whether a tunnel is listening.
-public struct TCPPortProbe: PortProbing {
+/// Sends a Postgres SSLRequest and waits for the one-byte reply. A bare TCP connect is not
+/// enough: session-manager-plugin keeps accepting connections after its SSM session died.
+public struct PostgresProbe: PortProbing {
     public init() {}
 
     public func isOpen(host: String, port: Int) async -> Bool {
@@ -153,13 +154,17 @@ public struct TCPPortProbe: PortProbing {
         defer { freeaddrinfo(results) }
         var candidate: UnsafeMutablePointer<addrinfo>? = first
         while let info = candidate {
-            if connect(info.pointee, timeout: timeout) { return true }
+            if answersSSLRequest(info.pointee, connectTimeout: timeout) { return true }
             candidate = info.pointee.ai_next
         }
         return false
     }
 
-    private static func connect(_ info: addrinfo, timeout: Int) -> Bool {
+    private static let sslRequest: [UInt8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xD2, 0x16, 0x2F]
+    // A healthy but slow SSM tunnel can take seconds to forward the first byte: killing it would be worse.
+    private static let replyTimeoutMilliseconds: Int32 = 5000
+
+    private static func answersSSLRequest(_ info: addrinfo, connectTimeout: Int) -> Bool {
         let socketFD = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
         guard socketFD >= 0 else { return false }
         defer { close(socketFD) }
@@ -167,6 +172,15 @@ public struct TCPPortProbe: PortProbing {
         setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         let flags = fcntl(socketFD, F_GETFL)
         _ = fcntl(socketFD, F_SETFL, flags | O_NONBLOCK)
+        guard connect(socketFD, info, timeout: connectTimeout),
+              send(socketFD, sslRequest, sslRequest.count, 0) == sslRequest.count else { return false }
+        var descriptor = pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0)
+        guard poll(&descriptor, 1, replyTimeoutMilliseconds) == 1 else { return false }
+        var reply: UInt8 = 0
+        return recv(socketFD, &reply, 1, 0) == 1
+    }
+
+    private static func connect(_ socketFD: Int32, _ info: addrinfo, timeout: Int) -> Bool {
         if Darwin.connect(socketFD, info.ai_addr, info.ai_addrlen) == 0 { return true }
         guard errno == EINPROGRESS else { return false }
         var descriptor = pollfd(fd: socketFD, events: Int16(POLLOUT), revents: 0)
